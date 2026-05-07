@@ -1,0 +1,19 @@
+command:
+  - "bash"
+  - "start.sh"
+
+env:
+  # PAT used by the Streamlit dashboard to run SELECT queries via the SQL Statement API.
+  # Generate one at: Workspace UI → Settings → Developer → Access tokens → Generate new token
+  # Only needs SELECT on the three UC tables.
+  - name: DATABRICKS_EXPORT_TOKEN
+    value: "<your-databricks-pat>"
+
+  # OAuth client_id and client_secret for the service principal that writes to Zerobus.
+  # See README → "Using Zerobus with an Existing Production App → Step 1" for how to create these.
+  # client_id  = applicationId from: databricks service-principals create --display-name "..."
+  # client_secret = generated via workspace UI: Settings → Service Principals → <sp> → Generate secret
+  - name: DATABRICKS_CLIENT_ID
+    value: "<your-service-principal-client-id>"
+  - name: DATABRICKS_CLIENT_SECRET
+    value: "<your-service-principal-client-secret>"
