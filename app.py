@@ -1,33 +1,15 @@
 """
-Databricks OTel Live Dashboard
+Databricks OTel Live Dashboard — powered by Zerobus
 - Streamlit web app deployed on Databricks Apps
-- Simulator runs as a background thread (started at import time)
-- Dashboard reads live counts and recent data from UC tables
+- Simulator runs as a supervised subprocess via start.sh
+- Spans/logs/metrics flow via OTLP gRPC → Zerobus → UC Delta tables
+- Dashboard reads live from UC tables via SQL Warehouse
 """
 import streamlit as st
-import time, json, urllib.request, os, threading
+import time, json, urllib.request, os
 from datetime import datetime, timezone
 
 from otel_exporter import get_token, HOST, WAREHOUSE_ID, CATALOG, SCHEMA, PREFIX, _get_host
-
-# ── Start simulator thread once at import time (not inside Streamlit callbacks) ──
-_SIM_STARTED = False
-def _start_simulator_once():
-    global _SIM_STARTED
-    if _SIM_STARTED:
-        return
-    _SIM_STARTED = True
-    def _run():
-        try:
-            import simulator
-            simulator.main()
-        except Exception as e:
-            print(f"[app.py] Simulator thread error: {e}", flush=True)
-    t = threading.Thread(target=_run, daemon=True, name="otel-simulator")
-    t.start()
-    print(f"[app.py] Simulator thread started (tid={t.ident})", flush=True)
-
-_start_simulator_once()
 
 # ── Query helper ──────────────────────────────────────────────────────────────
 def _query(sql: str, timeout_s: int = 40) -> list[dict]:
@@ -76,23 +58,24 @@ st.set_page_config(
 )
 
 # ── Header ────────────────────────────────────────────────────────────────────
-st.title("📡 OpenTelemetry Live Dashboard")
+st.title("📡 OpenTelemetry Live Dashboard — Zerobus")
 st.caption(
-    f"App: **akash-otel-app** · "
     f"Tables: `{CATALOG}.{SCHEMA}.{PREFIX}_otel_{{spans,logs,metrics}}` · "
+    f"Pipeline: OTel SDK → OTLP gRPC → Zerobus → UC Delta · "
     f"Auto-refresh every 20s"
 )
 
-# Auth status
+# ── Auth / connection status ──────────────────────────────────────────────────
 _tok = get_token()
 _host_used = _get_host()
-_db_host = os.environ.get("DATABRICKS_HOST", "NOT SET")
 _db_export_tok = os.environ.get("DATABRICKS_EXPORT_TOKEN", "")
-st.caption(
-    f"Host: `{_host_used}` · "
-    f"Token: `{'SET len='+str(len(_tok)) if _tok else 'NOT SET'}` · "
-    f"EXPORT_TOKEN: `{'SET' if _db_export_tok else 'NOT SET'}`"
-)
+_client_id     = os.environ.get("DATABRICKS_CLIENT_ID", "")
+_client_secret = os.environ.get("DATABRICKS_CLIENT_SECRET", "")
+
+col_s1, col_s2, col_s3 = st.columns(3)
+col_s1.caption(f"Host: `{_host_used}`")
+col_s2.caption(f"SQL Token: `{'✅ SET' if _tok else '❌ MISSING'}`")
+col_s3.caption(f"Zerobus M2M: `{'✅ SET' if (_client_id and _client_secret) else '❌ MISSING'}`")
 
 st.divider()
 
@@ -108,10 +91,9 @@ c1, c2, c3, c4 = st.columns(4)
 c1.metric("Total Spans",   f"{count_map.get('spans',   0):,}")
 c2.metric("Total Logs",    f"{count_map.get('logs',    0):,}")
 c3.metric("Total Metrics", f"{count_map.get('metrics', 0):,}")
-c4.metric("Simulator",     "🟢 Running (separate process)", help="Generating ~3 requests/sec via simulator.py")
+c4.metric("Zerobus Writer", "🟢 Running", help="Simulator generates ~3 req/s; exported via OTLP gRPC to Zerobus")
 
 st.divider()
-
 col_left, col_right = st.columns(2)
 
 # ── Recent spans ──────────────────────────────────────────────────────────────
@@ -127,16 +109,12 @@ with col_left:
     if recent_spans:
         import pandas as pd
         df = pd.DataFrame(recent_spans)
-        def _color_status(val):
-            return "color: #e74c3c; font-weight:bold" if val == "ERROR" else "color: #2ecc71"
-        st.dataframe(
-            df.style.applymap(_color_status, subset=["status"]),
-            use_container_width=True, hide_index=True
-        )
+        df["status"] = df["status"].fillna("OK")
+        st.dataframe(df, use_container_width=True, hide_index=True)
     else:
-        st.info("No spans yet — simulator is warming up...")
+        st.info("No spans yet — Zerobus warming up...")
 
-# ── Log severity breakdown ─────────────────────────────────────────────────────
+# ── Log severity breakdown ────────────────────────────────────────────────────
 with col_right:
     st.subheader("📋 Log Severity Breakdown")
     sev_rows = _query(
@@ -164,15 +142,15 @@ with col_right:
 st.divider()
 col_a, col_b = st.columns(2)
 
-# ── Top endpoints ──────────────────────────────────────────────────────────────
+# ── Top endpoints ─────────────────────────────────────────────────────────────
 with col_a:
     st.subheader("🌐 Top Endpoints by Spans")
     ep_rows = _query(
-        f"SELECT attributes::`http.route`::STRING AS endpoint, "
+        f"SELECT name AS endpoint, "
         f"COUNT(*) AS spans, "
         f"ROUND(AVG((end_time_unix_nano-start_time_unix_nano)/1e6),1) AS avg_ms "
         f"FROM {CATALOG}.{SCHEMA}.{PREFIX}_otel_spans "
-        f"WHERE name LIKE 'GET %' OR name LIKE 'POST %' OR name LIKE 'PUT %' OR name LIKE 'DELETE %' "
+        f"WHERE name LIKE 'GET %' OR name LIKE 'POST %' OR name LIKE 'PUT %' OR name LIKE 'DELETE %' OR name LIKE 'PATCH %' "
         f"GROUP BY endpoint ORDER BY spans DESC LIMIT 10"
     )
     if ep_rows:
@@ -189,24 +167,23 @@ with col_a:
     else:
         st.info("No endpoint data yet...")
 
-# ── Recent error logs ──────────────────────────────────────────────────────────
+# ── Recent error logs ─────────────────────────────────────────────────────────
 with col_b:
     st.subheader("🚨 Recent Errors & Warnings")
     err_logs = _query(
         f"SELECT time, severity_text, CAST(body AS STRING) AS message "
         f"FROM {CATALOG}.{SCHEMA}.{PREFIX}_otel_logs "
         f"WHERE severity_text IN ('ERROR','WARN','WARNING') "
+        f"AND time > CURRENT_TIMESTAMP - INTERVAL 24 HOURS "
         f"ORDER BY time DESC LIMIT 15"
     )
     if err_logs:
         import pandas as pd
         df = pd.DataFrame(err_logs)
         df["message"] = df["message"].str.strip('"').str[:80]
-        def _row_color(row):
-            c = "#ffebee" if row.severity_text == "ERROR" else "#fff8e1"
-            return [f"background-color:{c}"]*len(row)
+        df["sev"] = df["severity_text"].map({"ERROR": "🔴 ERROR", "WARN": "🟡 WARN", "WARNING": "🟡 WARN"}).fillna(df["severity_text"])
         st.dataframe(
-            df.style.apply(_row_color, axis=1),
+            df[["time", "sev", "message"]].rename(columns={"sev": "severity"}),
             use_container_width=True, hide_index=True
         )
     else:
@@ -214,7 +191,7 @@ with col_b:
 
 st.divider()
 
-# ── Metrics summary ────────────────────────────────────────────────────────────
+# ── Metrics summary ───────────────────────────────────────────────────────────
 st.subheader("📊 Metric Instruments")
 met_rows = _query(
     f"SELECT name, metric_type, COUNT(*) AS data_points "
@@ -229,10 +206,41 @@ if met_rows:
 else:
     st.info("No metric data yet...")
 
-# ── Footer / refresh ───────────────────────────────────────────────────────────
+# ── Zerobus pipeline health ───────────────────────────────────────────────────
+st.divider()
+st.subheader("🔌 Zerobus Pipeline Health")
+
+zb_col1, zb_col2, zb_col3 = st.columns(3)
+with zb_col1:
+    rate_rows = _query(
+        f"SELECT ROUND(COUNT(*) / 5.0, 1) AS rate "
+        f"FROM {CATALOG}.{SCHEMA}.{PREFIX}_otel_spans "
+        f"WHERE time > CURRENT_TIMESTAMP - INTERVAL 5 MINUTES"
+    )
+    rate = float(rate_rows[0]["rate"]) if rate_rows and rate_rows[0]["rate"] else 0
+    st.metric("Spans/min (avg 5m)", f"{rate:,.1f}", help="Avg spans per minute over the last 5 minutes via Zerobus")
+
+with zb_col2:
+    log_rate_rows = _query(
+        f"SELECT ROUND(COUNT(*) / 5.0, 1) AS rate "
+        f"FROM {CATALOG}.{SCHEMA}.{PREFIX}_otel_logs "
+        f"WHERE time > CURRENT_TIMESTAMP - INTERVAL 5 MINUTES"
+    )
+    log_rate = float(log_rate_rows[0]["rate"]) if log_rate_rows and log_rate_rows[0]["rate"] else 0
+    st.metric("Logs/min (avg 5m)", f"{log_rate:,.1f}", help="Avg log records per minute over the last 5 minutes via Zerobus")
+
+with zb_col3:
+    newest_rows = _query(
+        f"SELECT MAX(time) AS latest FROM {CATALOG}.{SCHEMA}.{PREFIX}_otel_spans"
+    )
+    latest_ts = newest_rows[0]["latest"] if newest_rows else "unknown"
+    st.metric("Last Write", latest_ts[:19] if latest_ts else "—", help="Timestamp of the most recent span written by Zerobus")
+
+# ── Footer ────────────────────────────────────────────────────────────────────
 st.divider()
 ts = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-st.caption(f"Last refreshed: **{ts}** · Simulator running as separate process · Data written to UC every ~4s")
+st.caption(f"Last refreshed: **{ts}** · OTel SDK → OTLP gRPC → Zerobus → `{CATALOG}.{SCHEMA}` UC tables")
 
+# ── Auto-refresh ──────────────────────────────────────────────────────────────
 time.sleep(20)
 st.rerun()

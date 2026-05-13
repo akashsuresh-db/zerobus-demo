@@ -1,89 +1,101 @@
-# OpenTelemetry Collector configuration for Databricks Zerobus ingestion
-# Handles token refresh automatically — recommended for production use.
-# Run: otelcol --config collector.yaml
+# OTel Collector — Databricks Zerobus ingestion
+#
+#   bearertokenauth — reads pre-fetched M2M token from /tmp/zerobus_token
+#   memory_limiter  — backpressure before OOM
+#   retry_on_failure — exponential backoff on transient errors
+#   health_check    — start.sh polls :13133 before releasing the simulator
 
 extensions:
-  oauth2client/spans:
-    client_id: ${env:DATABRICKS_CLIENT_ID}
-    client_secret: ${env:DATABRICKS_CLIENT_SECRET}
-    token_url: https://${env:WORKSPACE_URL}/oidc/v1/token
-    scopes: ["all-apis"]
-    endpoint_params:
-      resource: "api://databricks/workspaces/${env:WORKSPACE_ID}/zerobusDirectWriteApi"
-      authorization_details: >-
-        [{"type":"unity_catalog_privileges","privileges":["USE CATALOG"],"object_type":"CATALOG","object_full_path":"${env:CATALOG}"},
-         {"type":"unity_catalog_privileges","privileges":["USE SCHEMA"],"object_type":"SCHEMA","object_full_path":"${env:CATALOG}.${env:SCHEMA}"},
-         {"type":"unity_catalog_privileges","privileges":["SELECT","MODIFY"],"object_type":"TABLE","object_full_path":"${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_spans"}]
+  health_check:
+    endpoint: 0.0.0.0:13133
 
-  oauth2client/logs:
-    client_id: ${env:DATABRICKS_CLIENT_ID}
-    client_secret: ${env:DATABRICKS_CLIENT_SECRET}
-    token_url: https://${env:WORKSPACE_URL}/oidc/v1/token
-    scopes: ["all-apis"]
-    endpoint_params:
-      resource: "api://databricks/workspaces/${env:WORKSPACE_ID}/zerobusDirectWriteApi"
-      authorization_details: >-
-        [{"type":"unity_catalog_privileges","privileges":["USE CATALOG"],"object_type":"CATALOG","object_full_path":"${env:CATALOG}"},
-         {"type":"unity_catalog_privileges","privileges":["USE SCHEMA"],"object_type":"SCHEMA","object_full_path":"${env:CATALOG}.${env:SCHEMA}"},
-         {"type":"unity_catalog_privileges","privileges":["SELECT","MODIFY"],"object_type":"TABLE","object_full_path":"${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_logs"}]
-
-  oauth2client/metrics:
-    client_id: ${env:DATABRICKS_CLIENT_ID}
-    client_secret: ${env:DATABRICKS_CLIENT_SECRET}
-    token_url: https://${env:WORKSPACE_URL}/oidc/v1/token
-    scopes: ["all-apis"]
-    endpoint_params:
-      resource: "api://databricks/workspaces/${env:WORKSPACE_ID}/zerobusDirectWriteApi"
-      authorization_details: >-
-        [{"type":"unity_catalog_privileges","privileges":["USE CATALOG"],"object_type":"CATALOG","object_full_path":"${env:CATALOG}"},
-         {"type":"unity_catalog_privileges","privileges":["USE SCHEMA"],"object_type":"SCHEMA","object_full_path":"${env:CATALOG}.${env:SCHEMA}"},
-         {"type":"unity_catalog_privileges","privileges":["SELECT","MODIFY"],"object_type":"TABLE","object_full_path":"${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_metrics"}]
+  bearertokenauth:
+    filename: "/tmp/zerobus_token"
 
 receivers:
   otlp:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
 
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+
   batch:
+    send_batch_size: 256
+    send_batch_max_size: 512
     timeout: 5s
-    send_batch_size: 50
 
 exporters:
   otlp/spans:
-    endpoint: ${env:WORKSPACE_ID}.zerobus.${env:REGION}.cloud.databricks.com:443
+    endpoint: 1444828305810485.zerobus.us-west-2.cloud.databricks.com:443
     auth:
-      authenticator: oauth2client/spans
+      authenticator: bearertokenauth
     headers:
-      x-databricks-zerobus-table-name: "${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_spans"
+      x-databricks-zerobus-table-name: "akash_s_otel.otel.akash_s_otel_spans"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 5000
 
   otlp/logs:
-    endpoint: ${env:WORKSPACE_ID}.zerobus.${env:REGION}.cloud.databricks.com:443
+    endpoint: 1444828305810485.zerobus.us-west-2.cloud.databricks.com:443
     auth:
-      authenticator: oauth2client/logs
+      authenticator: bearertokenauth
     headers:
-      x-databricks-zerobus-table-name: "${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_logs"
+      x-databricks-zerobus-table-name: "akash_s_otel.otel.akash_s_otel_logs"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 5000
 
   otlp/metrics:
-    endpoint: ${env:WORKSPACE_ID}.zerobus.${env:REGION}.cloud.databricks.com:443
+    endpoint: 1444828305810485.zerobus.us-west-2.cloud.databricks.com:443
     auth:
-      authenticator: oauth2client/metrics
+      authenticator: bearertokenauth
     headers:
-      x-databricks-zerobus-table-name: "${env:CATALOG}.${env:SCHEMA}.${env:TABLE_PREFIX}_otel_metrics"
+      x-databricks-zerobus-table-name: "akash_s_otel.otel.akash_s_otel_metrics"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 5000
 
 service:
-  extensions: [oauth2client/spans, oauth2client/logs, oauth2client/metrics]
+  extensions:
+    - health_check
+    - bearertokenauth
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [otlp/spans]
     logs:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [otlp/logs]
     metrics:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, batch]
       exporters: [otlp/metrics]
+  telemetry:
+    logs:
+      level: info
